@@ -1,0 +1,137 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>Geography Game – Player</title>
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+  <style>
+    body { font-family: sans-serif; margin: 0; padding: 0; }
+    header { padding: 0.75rem 1rem; background: #1976d2; color: white; }
+    main { padding: 1rem; }
+    #map { height: 60vh; border: 1px solid #ccc; margin-top: 1rem; }
+    #send-answer { width: 80%; height: 4rem; display: block; margin: 1rem auto 0 auto; font-size: 2rem; }
+    #status { text-align: center; margin-top: 0.5rem; }
+    #question-text { font-size: 2rem; text-align: center;}
+    button { padding: 0.5rem 1rem; margin-top: 0.5rem; }
+    .info { margin-top: 0.5rem; font-size: 0.9rem; color: #555; }
+    .team-name { font-weight: bold; }
+    input[type="text"] { padding: 0.4rem; }
+  </style>
+</head>
+<body>
+<header>
+  {% if team %}
+    <div>Team: <span class="team-name">{{ team }}</span></div>
+  {% else %}
+    <div>Join the game</div>
+  {% endif %}
+</header>
+<main>
+  {% if not team %}
+    <h2>Enter your team name</h2>
+    <form method="post">
+      <input type="text" name="team" placeholder="Team name" required>
+      <button type="submit">Join</button>
+    </form>
+  {% else %}
+    <h2>Current question</h2>
+    <div id="question-text">Waiting for quizmaster to select a question…</div>
+
+    <div id="map"></div>
+    <button id="send-answer" disabled>Send answer</button>
+    <div class="info" id="status"></div>
+  {% endif %}
+</main>
+
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+{% if team %}
+<script>
+// Allow deeper zoom for more precise selection; enable touch interactions on phones
+let map = L.map('map', {worldCopyJump: true, maxZoom: 18, tap: false}).setView([20, 0], 2);
+L.tileLayer(
+  'https://cartodb-basemaps-a.global.ssl.fastly.net/light_nolabels/{z}/{x}/{y}.png',
+  {
+    maxZoom: 18,
+    minZoom: 1,
+    attribution: '&copy; OpenStreetMap & CartoDB'
+  }
+).addTo(map);
+
+let marker = null;
+let currentQuestionId = null;
+let hasQuestion = false;
+
+function loadCurrentQuestion() {
+  fetch("/api/current_question")
+    .then(r => r.json())
+    .then(data => {
+      if (!data.id && data.id !== 0) {
+        document.getElementById("question-text").innerText = "Waiting for quizmaster to select a question…";
+        document.getElementById("send-answer").disabled = true;
+        hasQuestion = false;
+        return;
+      }
+      if (currentQuestionId !== data.id) {
+        currentQuestionId = data.id;
+        hasQuestion = true;
+        document.getElementById("question-text").innerText = data.text;
+        document.getElementById("status").innerText = "Tap on the map to choose your answer, then press 'Send answer'.";
+        if (marker) {
+          map.removeLayer(marker);
+          marker = null;
+        }
+        document.getElementById("send-answer").disabled = true;
+      }
+    })
+    .catch(err => console.error(err));
+}
+
+// Allow tapping to drop a marker, and make the marker draggable so phone users can fine-tune
+map.on('click', function(e) {
+  if (!hasQuestion) return;
+  if (marker) {
+    marker.setLatLng(e.latlng);
+  } else {
+    marker = L.marker(e.latlng, {draggable: true}).addTo(map);
+    // update status when user drags the marker to fine tune
+    marker.on('dragend', function(ev) {
+      const p = ev.target.getLatLng();
+      document.getElementById("status").innerText = "Selected: " + p.lat.toFixed(5) + ", " + p.lng.toFixed(5);
+    });
+  }
+  document.getElementById("send-answer").disabled = false;
+  document.getElementById("status").innerText = "Selected: " + e.latlng.lat.toFixed(5) + ", " + e.latlng.lng.toFixed(5) + " — you can drag the marker for finer placement.";
+});
+
+document.getElementById("send-answer").addEventListener("click", function() {
+  if (!marker || currentQuestionId === null) return;
+  const pos = marker.getLatLng();
+  fetch("/api/answer", {
+    method: "POST",
+    headers: {"Content-Type": "application/json"},
+    body: JSON.stringify({
+      question_id: currentQuestionId,
+      lat: pos.lat,
+      lon: pos.lng
+    })
+  }).then(r => r.json())
+    .then(data => {
+      if (data.error) {
+        document.getElementById("status").innerText = "Error: " + data.error;
+      } else {
+        document.getElementById("status").innerText = "Answer sent!";
+        document.getElementById("send-answer").disabled = true;
+      }
+    })
+    .catch(err => {
+      console.error(err);
+      document.getElementById("status").innerText = "Error sending answer.";
+    });
+});
+
+loadCurrentQuestion();
+setInterval(loadCurrentQuestion, 3000);
+</script>
+{% endif %}
+</body>
+</html>

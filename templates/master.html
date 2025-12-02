@@ -1,0 +1,215 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>Geography Game – Quizmaster</title>
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+  <style>
+    body { font-family: sans-serif; margin: 0; }
+    header { padding: 0.75rem 1rem; background: #424242; color: white; }
+    main { padding: 1rem; display: flex; gap: 1rem; }
+    #left { flex: 1; max-width: 320px; }
+    #map-container { flex: 3; }
+    #map { height: 70vh; border: 1px solid #ccc; }
+    select, button { width: 100%; padding: 0.4rem; margin-top: 0.4rem; }
+    h2 { margin-top: 0; }
+    table { border-collapse: collapse; width: 100%; margin-top: 0.5rem; }
+    th, td { border: 1px solid #ddd; padding: 0.25rem 0.4rem; font-size: 0.9rem; text-align: left; }
+    .winner { font-weight: bold; color: #1976d2; }
+  </style>
+</head>
+<body>
+<header>
+  <h1>Geography Game – Quizmaster</h1>
+</header>
+<main>
+  <section id="left">
+    <h2>Question control</h2>
+    <label for="question-select">Select question:</label>
+    <select id="question-select">
+      {% for q in questions %}
+        <option value="{{ q.id }}" {% if current_question_id == q.id %}selected{% endif %}>#{{ q.id }} – {{ q.text }}</option>
+      {% endfor %}
+    </select>
+  <button id="set-question">Set current question</button>
+  <button id="next-question">Next question</button>
+    <button id="load-answers">Show teams' answers</button>
+    <button id="grade-question">Show correct location &amp; award point</button>
+
+    <h2>Scores</h2>
+    <div id="scores">
+      <!-- filled by JS -->
+    </div>
+
+    <h2>Round result</h2>
+    <div id="round-result"></div>
+  </section>
+
+  <section id="map-container">
+    <div id="current-question-text" style="padding:0.5rem 0; font-size:1.1rem; font-weight:600;">Aktuelle Frage: </div>
+    <div id="map"></div>
+  </section>
+</main>
+
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<script>
+// Increase maxZoom so quizmaster can zoom in to inspect answers closely
+let map = L.map('map', {worldCopyJump: true, maxZoom: 18}).setView([20, 0], 2);
+L.tileLayer(
+  'https://cartodb-basemaps-a.global.ssl.fastly.net/light_nolabels/{z}/{x}/{y}.png',
+  {
+    maxZoom: 18,
+    minZoom: 1,
+    attribution: '&copy; OpenStreetMap & CartoDB'
+  }
+).addTo(map);
+
+let answerMarkers = [];
+let correctMarker = null;
+
+let goldIcon = new L.Icon({
+  iconUrl: 'https://raw.githubusercontent.com/pointhi/leaflet-color-markers/master/img/marker-icon-2x-gold.png',
+  shadowUrl: 'https://cdnjs.cloudflare.com/ajax/libs/leaflet/0.7.7/images/marker-shadow.png',
+  iconSize: [25, 41],
+  iconAnchor: [12, 41],
+  popupAnchor: [1, -34],
+  shadowSize: [41, 41]
+});
+
+function clearMarkers() {
+  answerMarkers.forEach(m => map.removeLayer(m));
+  answerMarkers = [];
+  if (correctMarker) {
+    map.removeLayer(correctMarker);
+    correctMarker = null;
+  }
+}
+
+document.getElementById("set-question").addEventListener("click", function() {
+  const qid = parseInt(document.getElementById("question-select").value);
+  clearMarkers();
+  document.getElementById("round-result").innerText = "";
+  fetch("/api/set_question", {
+    method: "POST",
+    headers: {"Content-Type": "application/json"},
+    body: JSON.stringify({question_id: qid})
+    }).then(r => r.json())
+    .then(data => {
+      // optional: show confirmation
+      updateCurrentQuestionDisplay();
+    });
+});
+
+// Advance to the next question in the select list (wraps to first). This will
+// set the next question as current and clear any displayed answers/results.
+document.getElementById("next-question").addEventListener("click", function() {
+  const sel = document.getElementById("question-select");
+  const opts = sel.options;
+  if (!opts || opts.length === 0) return;
+  const curIndex = sel.selectedIndex;
+  const nextIndex = (curIndex + 1) % opts.length;
+  sel.selectedIndex = nextIndex;
+  updateCurrentQuestionDisplay();
+  // re-use the set-question flow to update server state
+  const qid = parseInt(opts[nextIndex].value);
+  clearMarkers();
+  document.getElementById("round-result").innerText = "";
+  fetch("/api/set_question", {
+    method: "POST",
+    headers: {"Content-Type": "application/json"},
+    body: JSON.stringify({question_id: qid})
+  }).then(r => r.json())
+    .then(data => {
+      // optional: show confirmation
+      updateCurrentQuestionDisplay();
+    });
+});
+
+function updateCurrentQuestionDisplay() {
+  const sel = document.getElementById("question-select");
+  const display = document.getElementById("current-question-text");
+  if (!sel || !display) return;
+  const opt = sel.options[sel.selectedIndex];
+  display.innerText = opt ? `Current question: ${opt.text}` : "";
+}
+
+document.getElementById("load-answers").addEventListener("click", function() {
+  const qid = parseInt(document.getElementById("question-select").value);
+  clearMarkers();
+  fetch(`/api/answers?question_id=${qid}`)
+    .then(r => r.json())
+    .then(data => {
+      const boundaries = [];
+        for (const [team, ans] of Object.entries(data)) {
+          const latlng = [ans.lat, ans.lon];
+          const marker = L.marker(latlng).addTo(map)
+            .bindPopup(team + "<br>" + ans.lat.toFixed(2) + ", " + ans.lon.toFixed(2));
+          answerMarkers.push(marker);
+          boundaries.push(latlng);
+        }
+        if (boundaries.length > 0) {
+          // If there's only one answer, fitBounds will usually zoom in extremely far.
+          // For a single marker use a reasonable fixed zoom level instead. For multiple
+          // markers, limit the maximum zoom produced by fitBounds so we don't end up
+          // pin-level close on desktop.
+          if (boundaries.length === 1) {
+            map.setView(boundaries[0], 6);
+          } else {
+            map.fitBounds(boundaries, {padding: [30, 30], maxZoom: 6});
+          }
+      }
+    });
+});
+
+document.getElementById("grade-question").addEventListener("click", function() {
+  const qid = parseInt(document.getElementById("question-select").value);
+  fetch("/api/grade", {
+    method: "POST",
+    headers: {"Content-Type": "application/json"},
+    body: JSON.stringify({question_id: qid})
+  }).then(r => r.json())
+    .then(data => {
+      if (data.error) {
+        document.getElementById("round-result").innerText = data.error;
+        return;
+      }
+      if (correctMarker) {
+        map.removeLayer(correctMarker);
+      }
+      const c = data.correct;
+      correctMarker = L.marker([c.lat, c.lon], { icon: goldIcon }).addTo(map)
+        .bindPopup("Correct location").openPopup();
+
+      let html = "<p><strong>Winners:</strong> " + data.winners.join(", ") + "</p>";
+      html += "<table><tr><th>Team</th><th>Distance (km)</th></tr>";
+      data.distances.sort((a, b) => a.distance_km - b.distance_km);
+      for (const d of data.distances) {
+        const cls = data.winners.includes(d.team) ? "winner" : "";
+        html += `<tr class="${cls}"><td>${d.team}</td><td>${d.distance_km.toFixed(1)}</td></tr>`;
+      }
+      html += "</table>";
+      document.getElementById("round-result").innerHTML = html;
+      loadScores();
+    });
+});
+
+function loadScores() {
+  fetch("/api/scores")
+    .then(r => r.json())
+    .then(data => {
+      let html = "<table><tr><th>Team</th><th>Score</th></tr>";
+      const arr = Object.entries(data).map(([team, v]) => ({team, score: v.score}));
+      arr.sort((a, b) => b.score - a.score);
+      for (const row of arr) {
+        html += `<tr><td>${row.team}</td><td>${row.score}</td></tr>`;
+      }
+      html += "</table>";
+      document.getElementById("scores").innerHTML = html;
+    });
+}
+
+loadScores();
+setInterval(loadScores, 5000);
+</script>
+</body>
+</html>
